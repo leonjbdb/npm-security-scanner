@@ -318,6 +318,13 @@ class ProjectFinding:
 
 
 @dataclass(frozen=True)
+class ProjectIocFinding:
+    name: str
+    version: str
+    sources: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class ScanDiscovery:
     installs: list[Install]
     checked_dirs: tuple[str, ...]
@@ -379,6 +386,21 @@ def group_findings_by_project(
             )
     for findings in by_project.values():
         findings.sort(key=lambda finding: (finding.name, finding.version))
+    return dict(sorted(by_project.items()))
+
+
+def group_ioc_hits_by_project(installs: list[Install]) -> dict[str, list[ProjectIocFinding]]:
+    grouped: dict[str, dict[tuple[str, str], set[str]]] = {}
+    for inst in installs:
+        project_bucket = grouped.setdefault(inst.project, {})
+        project_bucket.setdefault((inst.name, inst.version), set()).add(inst.lockfile)
+
+    by_project: dict[str, list[ProjectIocFinding]] = {}
+    for project, findings in grouped.items():
+        by_project[project] = [
+            ProjectIocFinding(name, version, tuple(sorted(sources)))
+            for (name, version), sources in sorted(findings.items())
+        ]
     return dict(sorted(by_project.items()))
 
 
@@ -700,6 +722,22 @@ def parse_manifest(path: Path) -> tuple[list[tuple[str, str]], list[tuple[str, s
     return locked, specs
 
 
+def exact_manifest_spec_pair(name: str, spec: str) -> tuple[str, str] | None:
+    spec = spec.strip()
+    if SEMVERISH_RE.match(spec):
+        return name, spec
+    if not spec.startswith("npm:"):
+        return None
+
+    target = spec[4:]
+    if "@" not in target:
+        return None
+    package_name, version = target.rsplit("@", 1)
+    if not package_name or not SEMVERISH_RE.match(version):
+        return None
+    return package_name, version
+
+
 def parse_npm_lock(path: Path) -> list[tuple[str, str]]:
     out: list[tuple[str, str]] = []
     try:
@@ -845,6 +883,10 @@ def collect_package_file(
             installs.append(Install(n, v, project, rel, str(path), locked=True))
         for n, v in spec_pairs:
             installs.append(Install(n, v, project, rel, str(path), locked=False))
+            exact_pair = exact_manifest_spec_pair(n, v)
+            if exact_pair:
+                exact_name, exact_version = exact_pair
+                installs.append(Install(exact_name, exact_version, project, rel, str(path), locked=True))
         return
     for n, v in pairs:
         installs.append(Install(n, v, project, rel, str(path), locked=True))
@@ -1330,6 +1372,7 @@ def main() -> int:
         if inst.name in iocs and inst.version in iocs[inst.name]:
             ioc_hits.append(inst)
     grouped_ioc_hits = group_installs(ioc_hits)
+    ioc_hits_by_project = group_ioc_hits_by_project(ioc_hits)
 
     print()
     print("=" * 72)
@@ -1338,12 +1381,12 @@ def main() -> int:
     if not grouped_ioc_hits:
         print("None.")
     else:
-        for h in grouped_ioc_hits:
-            print(f"  [HIT] {h.name}@{h.version}")
-            for project in h.projects:
-                print(f"        project: {project}")
-            for lockfile in h.lockfiles:
-                print(f"        source:  {lockfile}")
+        for project, findings in ioc_hits_by_project.items():
+            print(project_title(project, scan_roots))
+            for finding in findings:
+                print(f"  [HIT] {finding.name}@{finding.version}")
+                for source in finding.sources:
+                    print(f"        source:  {source}")
         print()
         print("REMEDIATION")
         print("  Assume secrets accessible to the install environment are compromised.")
@@ -1500,13 +1543,73 @@ def main() -> int:
     emit_summary(f"  Root:               {root_label}")
     emit_summary(f"  IOC source:         {args.iocs}")
     emit_summary(f"  Projects checked:   {len(discovery.projects)}")
-    emit_summary(f"  IOC hits:           {len(grouped_ioc_hits)}")
+    emit_summary("  Security status:    "
+                 f"{'COMPROMISED PACKAGE MATCHES FOUND - ACTION REQUIRED' if grouped_ioc_hits else 'No IOC matches found'}")
+    emit_summary(f"  Compromised projects: {len(ioc_hits_by_project)}")
+    emit_summary(f"  IOC hits:           {len(ioc_hits)}")
     emit_summary(f"  Fresh ({freshness_label}) pkgs: "
                  f"{len(fresh_hits) if not skip_freshness else 'skipped'}")
     emit_summary(f"  Unknown publish dates: "
                  f"{len(unknown_publish_dates) if not skip_freshness else 'skipped'}")
     emit_summary(f"  Inaccessible dirs:     {len(discovery.inaccessible_dirs)}")
-    summary_path.write_text("\n".join(summary_lines) + "\n", encoding="utf-8")
+    if grouped_ioc_hits:
+        emit_summary()
+        emit_summary("=" * 72)
+        emit_summary("SECURITY ALERT")
+        emit_summary("=" * 72)
+        emit_summary("Contact CERT or your security team.")
+        emit_summary("If you are working independantly, search online about how to take mandatory steps.")
+        emit_summary("Please also read: https://www.stepsecurity.io/blog/mini-shai-hulud-is-back-a-self-spreading-supply-chain-attack-hits-the-npm-ecosystem#am-i-affected")
+        emit_summary()
+        emit_summary("IOC MATCHES")
+        for project, findings in ioc_hits_by_project.items():
+            emit_summary(project_title(project, scan_roots))
+            for finding in findings:
+                emit_summary(f"  [HIT] {finding.name}@{finding.version}")
+                for source in finding.sources:
+                    emit_summary(f"        source:  {source}")
+
+    def report_section(lines: list[str], title: str) -> list[str]:
+        for index in range(1, len(lines) - 1):
+            if lines[index] == title and lines[index - 1] == "=" * 72 and lines[index + 1] == "=" * 72:
+                start = index - 1
+                if start > 0 and lines[start - 1] == "":
+                    start -= 1
+                end = len(lines)
+                for next_index in range(index + 2, len(lines) - 1):
+                    if (
+                        lines[next_index] == "=" * 72
+                        and next_index + 2 < len(lines)
+                        and lines[next_index + 2] == "=" * 72
+                    ):
+                        end = next_index - 1 if lines[next_index - 1] == "" else next_index
+                        break
+                section = lines[start:end]
+                while section and section[0] == "":
+                    section = section[1:]
+                while section and section[-1] == "":
+                    section = section[:-1]
+                return section
+        return []
+
+    report_order = [
+        "SUMMARY",
+        "SECURITY ALERT",
+        "INACCESSIBLE DIRECTORIES",
+        "FRESH PACKAGES",
+        "UNKNOWN PUBLISH DATES",
+        "COMPROMISED PACKAGES CHECKED AGAINST",
+        "PROJECT FOLDERS CHECKED",
+    ]
+    report_lines: list[str] = []
+    for title in report_order:
+        section = report_section(summary_lines, title)
+        if section:
+            if report_lines:
+                report_lines.append("")
+            report_lines.extend(section)
+
+    summary_path.write_text("\n".join(report_lines) + "\n", encoding="utf-8")
     print()
     print(f"[*] Summary file: {summary_path}")
 
